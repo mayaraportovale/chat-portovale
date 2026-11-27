@@ -2,13 +2,15 @@
 // Requer: npm i firebase-admin jose   e   "type": "module" no package.json
 // Variáveis (Vercel): ANTHROPIC_API_KEY, FIREBASE_SERVICE_ACCOUNT, ALLOWED_ORIGIN,
 //   PORTAL_JWT_PUBLIC_KEY (ou PORTAL_JWT_SECRET), PORTAL_JWT_ISSUER, PORTAL_JWT_AUDIENCE,
+//   SUPPORT_TICKET_URL (opcional), SUPPORT_WHATSAPP_PHONE (opcional, ex.: 5512999999999),
 //   ANTHROPIC_MODEL (opcional), RETENTION_DAYS (opcional, padrão 180)
 
 import { admin, db, applyCors, authenticate, rateLimited, cleanName } from '../lib/auth.js';
 
 const MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5';
 const MAX_MSG_CHARS = 2000;
-const MAX_HISTORY = 12;           // mensagens anteriores enviadas ao modelo
+const MAX_HISTORY = 12;
+const RETRIES_BEFORE_THIRD_STEP = 2; // 2 tentativas com falha; após a 2ª falha, vai para a 3ª (handoff)
 const KB_TTL_MS = 60_000;
 const TIMEOUT_MS = 20_000;
 const RETENTION_DAYS = Number(process.env.RETENTION_DAYS || 180);
@@ -17,29 +19,31 @@ const FV = () => admin.firestore.FieldValue;
 const expiresAt = () =>
   admin.firestore.Timestamp.fromMillis(Date.now() + RETENTION_DAYS * 86_400_000);
 
-// ── Base de conhecimento: lida no servidor ─────────────────────────
 let kbCache = { text: '', at: 0 };
 async function loadKB() {
   if (Date.now() - kbCache.at < KB_TTL_MS && kbCache.text) return kbCache.text;
   const snap = await db().collection('config').doc('kb').get();
   const text = snap.exists ? String(snap.data().content || '').trim() : '';
   if (text.length > 10) kbCache = { text, at: Date.now() };
-  return kbCache.text;
+  return text;
 }
 
-// ── Conversas persistidas no Firestore ─────────────────────────────
-// conversations/{id}            → metadados (userId, título, contadores)
-// conversations/{id}/messages/* → mensagens (n = ordem)
 async function openConversation(uid, userName, conversationId, firstMessage) {
   const col = db().collection('conversations');
   if (conversationId) {
-    if (typeof conversationId !== 'string' || !/^[A-Za-z0-9]{10,40}$/.test(conversationId)) return null;
+    if (typeof conversationId !== 'string' || !/^[A-Za-z0-9]{10,40}$/.test(conversationId)) {
+      return null;
+    }
     const ref = col.doc(conversationId);
     const snap = await ref.get();
-    // só o dono acessa a própria conversa
     if (!snap.exists || snap.data().userId !== uid) return null;
-    return { ref, count: snap.data().messageCount || 0 };
+    const data = snap.data();
+    return {
+      ref,
+      failedAttempts: Number(data.failedAttempts || 0),
+    };
   }
+
   const ref = col.doc();
   await ref.set({
     userId: uid,
@@ -49,9 +53,11 @@ async function openConversation(uid, userName, conversationId, firstMessage) {
     updatedAt: FV().serverTimestamp(),
     messageCount: 0,
     escalations: 0,
+    failedAttempts: 0,
+    status: 'active',
     expiresAt: expiresAt(),
   });
-  return { ref, count: 0 };
+  return { ref, failedAttempts: 0 };
 }
 
 async function loadHistory(convRef) {
@@ -61,27 +67,77 @@ async function loadHistory(convRef) {
   return msgs;
 }
 
-async function saveTurn(conv, { userText, replyText, escalated, sources, suggestions, intent }) {
-  const batch = db().batch();
-  const msgs = conv.ref.collection('messages');
-  batch.set(msgs.doc(), {
-    n: conv.count + 1, role: 'user', content: userText,
-    at: FV().serverTimestamp(), expiresAt: expiresAt(),
-  });
-  batch.set(msgs.doc(), {
-    n: conv.count + 2, role: 'assistant', content: replyText,
-    escalated, sources, suggestions, intent,
-    at: FV().serverTimestamp(), expiresAt: expiresAt(),
-  });
-  batch.update(conv.ref, {
-    updatedAt: FV().serverTimestamp(),
-    messageCount: conv.count + 2,
-    ...(escalated ? { escalations: FV().increment(1) } : {}),
-  });
-  await batch.commit();
+function buildHandoffOptions({ userName, intent, question }) {
+  const ticketUrl = process.env.SUPPORT_TICKET_URL || '/suporte/ticket';
+  const phone = String(process.env.SUPPORT_WHATSAPP_PHONE || '').replace(/\D/g, '');
+  const resumo = (intent || question || 'Dúvida no Portal Porto Vale').slice(0, 180);
+  const textoWhats = `Olá! Sou ${userName || 'cliente'} e a assistente Val não conseguiu concluir meu atendimento no portal. Assunto: ${resumo}`;
+
+  return {
+    ticket: {
+      label: 'Abrir ticket',
+      url: ticketUrl,
+      summary: resumo,
+    },
+    whatsapp: phone
+      ? {
+          label: 'Chamar no WhatsApp',
+          url: `https://wa.me/${phone}?text=${encodeURIComponent(textoWhats)}`,
+          summary: resumo,
+        }
+      : null,
+  };
 }
 
-// ── Ferramenta de resposta estruturada ─────────────────────────────
+async function saveTurn(conv, {
+  userText,
+  replyText,
+  status,
+  escalated,
+  failedAttemptsAfter,
+  sources,
+  suggestions,
+  intent,
+}) {
+  return db().runTransaction(async (tx) => {
+    const snap = await tx.get(conv.ref);
+    const currentCount = Number(snap.data()?.messageCount || 0);
+    const msgs = conv.ref.collection('messages');
+
+    tx.set(msgs.doc(), {
+      n: currentCount + 1,
+      role: 'user',
+      content: userText,
+      at: FV().serverTimestamp(),
+      expiresAt: expiresAt(),
+    });
+
+    tx.set(msgs.doc(), {
+      n: currentCount + 2,
+      role: 'assistant',
+      content: replyText,
+      status,
+      escalated,
+      failedAttempts: failedAttemptsAfter,
+      sources,
+      suggestions,
+      intent,
+      at: FV().serverTimestamp(),
+      expiresAt: expiresAt(),
+    });
+
+    tx.update(conv.ref, {
+      updatedAt: FV().serverTimestamp(),
+      messageCount: FV().increment(2),
+      failedAttempts: failedAttemptsAfter,
+      status: status === 'offer_handoff' ? 'handoff_offered' : 'active',
+      ...(escalated ? { escalations: FV().increment(1) } : {}),
+    });
+
+    return { currentCount };
+  });
+}
+
 const TOOL = {
   name: 'responder',
   description: 'Entrega a resposta final ao usuário.',
@@ -103,7 +159,7 @@ const TOOL = {
       sugestoes: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Até 3 perguntas da base (texto exato após "P:") mais próximas do pedido, quando houver dúvida ou ao escalar. Vazio se a resposta foi clara.',
+        description: 'Até 3 perguntas da base (texto exato após "P:") mais próximas do pedido, quando houver dúvida ou ao escalar.',
       },
       fontes: {
         type: 'array',
@@ -160,7 +216,6 @@ export default async function handler(req, res) {
 
     if (rateLimited(uid)) return res.status(429).json({ error: 'Muitas requisições' });
 
-    // O histórico NÃO vem do cliente: é lido do Firestore, filtrado pelo dono.
     const body = req.body || {};
     const message = typeof body.message === 'string' ? body.message.trim() : '';
     if (!message || message.length > MAX_MSG_CHARS) {
@@ -215,39 +270,103 @@ export default async function handler(req, res) {
       return res.status(502).json({ error: 'Resposta inválida do modelo' });
     }
 
-    const escalated = out.escalar;
     const answer = String(out.resposta || '').trim();
     const arr = (x, n) => (Array.isArray(x) ? x.map(String).slice(0, n) : []);
     const sources = arr(out.fontes, 5);
     const suggestions = arr(out.sugestoes, 3);
     const intent = String(out.intencao || '').slice(0, 200);
 
+    const modelCouldNotResolve = out.escalar || !answer;
+
+    let status = 'answered';
+    let replyText = answer;
+    let failedAttemptsAfter = 0;
+    let escalated = false;
+    let handoff = null;
+    let canRate = false;
+
+    if (modelCouldNotResolve) {
+      failedAttemptsAfter = conv.failedAttempts + 1;
+
+      if (failedAttemptsAfter === 1) {
+        status = 'clarify';
+        escalated = false;
+        replyText =
+          'Não encontrei exatamente o que você precisa na 1ª tentativa. Pode me explicar de outro jeito ou escolher uma das opções abaixo?';
+      } else if (failedAttemptsAfter === RETRIES_BEFORE_THIRD_STEP) {
+        status = 'clarify';
+        escalated = false;
+        replyText =
+          'Também não consegui localizar na 2ª tentativa. Tente reformular mais uma vez ou escolher um dos tópicos sugeridos antes de irmos para o encaminhamento.';
+      } else {
+        // Após a 2ª falha (3ª tentativa/etapa): oferece ticket, WhatsApp e avaliação
+        status = 'offer_handoff';
+        escalated = true;
+        canRate = true;
+        handoff = buildHandoffOptions({ userName, intent, question: message });
+        replyText =
+          'Após as 2 tentativas sem encontrar a resposta por aqui, chegamos à 3ª etapa: você pode abrir um ticket ou chamar a equipe no WhatsApp — e, se quiser, avaliar este atendimento.';
+      }
+    } else {
+      failedAttemptsAfter = 0;
+      status = 'answered';
+      escalated = false;
+      replyText = answer;
+    }
+
     await saveTurn(conv, {
       userText: message,
-      // no histórico, "escalou" vira texto neutro para o modelo não ver o marcador
-      replyText: escalated ? 'Não encontrei essa informação na base.' : answer,
-      escalated, sources, suggestions, intent,
+      replyText,
+      status,
+      escalated,
+      failedAttemptsAfter,
+      sources,
+      suggestions,
+      intent,
     });
 
-    // Evento leve para métricas e para listar as perguntas sem resposta
     db().collection('events').add({
-      uid, conversationId: conv.ref.id, at: FV().serverTimestamp(),
-      question: message.slice(0, 500), intent, escalated, sources,
-      model: MODEL, ms: Date.now() - started, status: 'ok', expiresAt: expiresAt(),
+      uid,
+      conversationId: conv.ref.id,
+      at: FV().serverTimestamp(),
+      question: message.slice(0, 500),
+      intent,
+      status,
+      attempt: modelCouldNotResolve ? failedAttemptsAfter : 0,
+      escalated,
+      sources,
+      model: MODEL,
+      ms: Date.now() - started,
+      statusCode: 'ok',
+      expiresAt: expiresAt(),
     }).catch(e => console.error('log', e.message));
 
     return res.status(200).json({
-      reply: escalated ? '[ESCALAR]' : answer,
+      reply: replyText,
+      status,
+      attempt: modelCouldNotResolve ? failedAttemptsAfter : null,
       suggestions,
       sources,
+      handoff,
+      canRate,
       conversationId: conv.ref.id,
     });
   } catch (err) {
     console.error('chat error', err);
     db().collection('events').add({
-      uid, at: FV().serverTimestamp(), status: 'error',
-      error: String(err.message).slice(0, 200), ms: Date.now() - started, expiresAt: expiresAt(),
+      uid,
+      at: FV().serverTimestamp(),
+      statusCode: 'error',
+      error: String(err.message).slice(0, 200),
+      ms: Date.now() - started,
+      expiresAt: expiresAt(),
     }).catch(() => {});
     return res.status(500).json({ error: 'Erro interno' });
   }
 }
+```[cite: 1]
+
+---
+
+### Próximo passo
+Agora vamos para o **`api/feedback.js`** (avaliação do chat + registro de clique em ticket/WhatsApp) e o **roteiro de teste do redirecionamento**. Quer que eu já gere os dois agora?
