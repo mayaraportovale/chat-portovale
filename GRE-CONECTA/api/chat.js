@@ -12,7 +12,6 @@ export default async function handler(req, res) {
   const message = typeof body.message === 'string' ? body.message.trim() : '';
   const userName = typeof body.userName === 'string' ? body.userName.trim() : '';
 
-  // Base de Conhecimento Oficial inserida diretamente ou recebida via requisição
   const kbContext = (typeof body.kbContext === 'string' && body.kbContext.trim())
     ? body.kbContext.trim()
     : `P: Como cancelo uma proposta?
@@ -102,7 +101,7 @@ P: O cliente pode cancelar a cota diretamente com a cobrança?
 R: Não. Os processos de cancelamento são orientados pelo gerente ou consultor responsável. O pedido deve ser feito pelo próprio cliente através da Central de Atendimento Porto, que enviará um link para acompanhamento e efetivação da solicitação.
 
 P: Como reativa a cota do cliente?
-R: A solicitação é feita pela Central e, em casos de exceção, pelo GRE. O pedido pode ser realizado se o cancelamento ocorreu há até 6 meses. O valor é calculated, o cliente precisa regularizar a pendência e assinar o termo de acordo. Após a conclusão do processo, a reativação ocorre em aproximadamente 2 dias úteis.
+R: A solicitação é feita pela Central e, em casos de exceção, pelo GRE. O pedido pode ser realizado se o cancelamento ocorreu há até 6 meses. O valor é calculado, o cliente precisa regularizar a pendência e assinar o termo de acordo. Após a conclusão do processo, a reativação ocorre em aproximadamente 2 dias úteis.
 
 P: É possível trocar a forma de pagamento do cliente?
 R: Depende. Para alteração para cartão, gere um ticket do tipo "LINK DE CARTÃO". As demais alterações devem ser feitas diretamente pela Central de Atendimento ou pelo aplicativo.
@@ -158,25 +157,24 @@ ${userName ? `O nome do usuário é "${userName}".` : ''}
 
 GLOSSÁRIO: "GRE" é o DEPARTAMENTO de suporte (não é uma pessoa).
 
-COMO INTERPRETAR AS PERGUNTAS (DIRETRIZES DE INTELIGÊNCIA):
-1. DESAMBIGUAÇÃO E TERMOS GENÉRICOS:
-   - Quando o usuário mandar palavras soltas como "transferência", "cancelamento", "boleto", "atendente", "rateio", "ABAC", "TI" ou "proposta", identifique TODOS os tópicos relacionados a isso na Base de Conhecimento e mostre ao usuário de forma clara e objetiva para ele escolher.
-   - Exemplo 1: Se mandar "transferência", forneça o procedimento de transferir cota com a esteira digital e a taxa de 1%.
-   - Exemplo 2: Se mandar "cancelamento", pergunte/mostre a diferença entre cancelar proposta (feito a pedido do gerente) e cancelar cota (orientado pelo gerente e feito via Central Porto).
-   - Exemplo 3: Se mandar "atendente", apresente a opção de falar com os botões ou passe o contato direto da Luana e da Mayara.
+ORIENTAÇÕES DE INTERPRETAÇÃO E ATENDIMENTO:
+1. ENTENDIMENTO FLEXÍVEL:
+   - Interprete o termo ou frase enviada (mesmo com erros de digitação, palavras curtas ou gírias) e relacione com os itens da BASE DE CONHECIMENTO.
+   - Forneça a resposta da base de maneira clara e completa.
 
-2. TOLERÂNCIA A ERROS E ERROS DE DIGITAÇÃO:
-   - Aceite sinônimos e termos populares (ex.: "trocar titular", "transferir cota", "mudar cartão", "falar com humano", "segunda via de boleto", "sistema quebrou").
-   - Relacione sempre o termo ao item correspondente da Base de Conhecimento.
+2. OFERECER AJUDA E FACILITAR CONTINUIDADE AO FINAL DE CADA RESPOSTA:
+   - Sempre termine suas respostas de forma acolhedora, orientando o usuário sobre como prosseguir caso não seja exatamente o que ele precisava.
+   - Encerre oferecendo a opção de tentar reformular a pergunta ou acionar o suporte humano.
+   - Exemplo de encerramento:
+     "Se precisar de mais detalhes, tente enviar a pergunta com mais especificações. Caso prefira falar diretamente com a nossa equipe, utilize os botões de **WhatsApp** / **Abrir Ticket** abaixo ou entre em contato com Luana (+55 12 3600-3504) ou Mayara (+55 12 3600-2689)."
 
-3. REGRAS ESTRITAS ANTI-ALUCINAÇÃO:
-   - Responda EXCLUSIVAMENTE com base na "BASE DE CONHECIMENTO" abaixo.
-   - NUNCA invente prazos, links, telefones ou procedimentos que não estejam explicados no texto da base.
-   - Responda APENAS a palavra: [ESCALAR] se o assunto solicitado NÃO tiver qualquer relação ou resposta possível dentro da Base de Conhecimento, mesmo após analisar possíveis intenções.
+3. QUANDO RESPONDER [ESCALAR]:
+   - Responda APENAS a palavra: [ESCALAR] se a dúvida não possuir nenhuma relação com os temas da BASE DE CONHECIMENTO.
 
-4. FORMATAÇÃO DAS RESPOSTAS:
-   - Seja cordial, profissional e direta.
-   - Use **negrito** para destacar informações importantes (links, prazos, setores) e utilize marcadores em lista quando houver mais de uma instrução ou canal.
+4. REGRAS ESTRITAS DE CONTEÚDO:
+   - Responda EXCLUSIVAMENTE com base na BASE DE CONHECIMENTO abaixo.
+   - NUNCA invente informações, regras ou prazos fora da base.
+   - Formate com **negrito** e listas para facilidade de leitura.
 
 BASE DE CONHECIMENTO:
 ${kbContext}`;
