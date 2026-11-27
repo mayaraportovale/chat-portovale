@@ -1,10 +1,15 @@
 // api/chat.js — versão endurecida
-// Requer: npm i firebase-admin   e   "type": "module" no package.json
+// Requer: npm i firebase-admin jose   e   "type": "module" no package.json
 // Variáveis de ambiente (Vercel):
 //   ANTHROPIC_API_KEY, FIREBASE_SERVICE_ACCOUNT (JSON da conta de serviço),
 //   ALLOWED_ORIGIN (ex.: https://porto-vale-chatbot.web.app), ANTHROPIC_MODEL (opcional)
+//   Autenticação pelo portal (use UMA das duas):
+//     PORTAL_JWT_PUBLIC_KEY  chave pública PEM (RS256) — recomendado
+//     PORTAL_JWT_SECRET      segredo compartilhado (HS256)
+//   PORTAL_JWT_ISSUER (ex.: portal-portovale), PORTAL_JWT_AUDIENCE (ex.: gre-chat)
 
 import admin from 'firebase-admin';
+import { jwtVerify, importSPKI } from 'jose';
 
 const MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5';
 const MAX_MSG_CHARS = 2000;
@@ -21,6 +26,28 @@ function getAdmin() {
     });
   }
   return admin;
+}
+
+// ── Autenticação: token curto assinado pelo portal ─────────────────
+let keyPromise;
+function getVerifyKey() {
+  if (!keyPromise) {
+    keyPromise = process.env.PORTAL_JWT_PUBLIC_KEY
+      ? importSPKI(process.env.PORTAL_JWT_PUBLIC_KEY.replace(/\\n/g, '\n'), 'RS256')
+      : Promise.resolve(new TextEncoder().encode(process.env.PORTAL_JWT_SECRET || ''));
+  }
+  return keyPromise;
+}
+async function verifyPortalToken(token) {
+  const { payload } = await jwtVerify(token, await getVerifyKey(), {
+    issuer: process.env.PORTAL_JWT_ISSUER,
+    audience: process.env.PORTAL_JWT_AUDIENCE,
+    algorithms: process.env.PORTAL_JWT_PUBLIC_KEY ? ['RS256'] : ['HS256'],
+    maxTokenAge: '15m',       // recusa tokens velhos mesmo que o exp seja longo
+    clockTolerance: 30,
+  });
+  if (!payload.sub) throw new Error('sem sub');
+  return payload;
 }
 
 // ── Base de conhecimento: lida no SERVIDOR, nunca enviada pelo cliente ──
@@ -118,13 +145,15 @@ export default async function handler(req, res) {
   let uid = null;
 
   try {
-    // 1) Autenticação: token do Firebase no cabeçalho
+    // 1) Autenticação: token emitido pelo portal no cabeçalho
     const token = (req.headers.authorization || '').replace(/^Bearer /, '');
     if (!token) return res.status(401).json({ error: 'Não autenticado' });
+    let claims;
     try {
-      uid = (await getAdmin().auth().verifyIdToken(token)).uid;
+      claims = await verifyPortalToken(token);
+      uid = String(claims.sub);
     } catch {
-      return res.status(401).json({ error: 'Token inválido' });
+      return res.status(401).json({ error: 'Token inválido ou expirado' });
     }
 
     // 2) Limite de uso
@@ -137,7 +166,8 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: 'Mensagem inválida' });
     }
     const history = cleanHistory(body.history);
-    const userName = cleanName(body.userName);
+    // O nome vem do token do portal (confiável), não do cliente
+    const userName = cleanName(String(claims.name || '').split(/\s+/)[0]);
 
     const kb = await loadKB();
     if (!kb) return res.status(503).json({ error: 'Base indisponível' });
