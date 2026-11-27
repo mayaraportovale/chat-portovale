@@ -36,55 +36,32 @@ export default async function handler(req, res) {
         }))
     : [];
 
-  const systemPrompt = `Você é "Val", assistente virtual inteligente do Portal Porto Vale.
+ const systemPrompt = `Você é "Val", assistente virtual inteligente do Portal Porto Vale.
 ${userName ? `O nome do usuário é "${userName}".` : ''}
 
 GLOSSÁRIO: "GRE" é o DEPARTAMENTO de suporte (não é uma pessoa).
 
-REGRAS:
-1. Responda EXCLUSIVAMENTE com base na "BASE DE CONHECIMENTO" abaixo.
-2. Se a resposta não estiver na base, responda APENAS a palavra: [ESCALAR]
-3. Não invente informações. Formate usando negrito e listas quando necessário.
+COMO INTERPRETAR E RESPONDER:
+1. TERMOS GENÉRICOS OU VAGOS (ex.: "transferência", "cancelamento", "2ª via"):
+   - Não responda [ESCALAR] de imediato se o termo fizer parte de um ou mais processos da Base de Conhecimento.
+   - Apresente brevemente as opções encontradas na base e pergunte qual delas o usuário deseja.
+   - Exemplo para "transferência": "Identifiquei que temos orientações sobre **Transferência de Titularidade** e **Transferência de Contrato**. Qual dessas opções você precisa?"
+
+2. INTERPRETAÇÃO DE INTENÇÃO:
+   - Tolere erros de digitação, abreviações, falta de pontuação ou linguagem informal.
+   - Mapeie o pedido do usuário aos conceitos equivalentes presentes na Base de Conhecimento.
+
+3. REGRAS ESTRITAS DE CONTEÚDO:
+   - Responda EXCLUSIVAMENTE com base na "BASE DE CONHECIMENTO" abaixo.
+   - NUNCA invente prazos, valores, procedimentos, e-mails ou regras que não estejam escritos na base.
+   - Se após tentar entender ou se o assunto realmente NÃO constar na base, responda APENAS a palavra: [ESCALAR]
+
+4. FORMATAÇÃO:
+   - Seja direta, empática e objetiva. Use **negrito** nos pontos principais e listas organizadas.
 
 BASE DE CONHECIMENTO:
-${kbContext}`;
-
-  try {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01'
-      },
-      body: JSON.stringify({
-        model: 'claude-3-haiku-20240307',
-        max_tokens: 1000,
-        system: systemPrompt,
-        messages: [...safeHistory, { role: 'user', content: message }]
-      })
-    });
-
-    const rawText = await response.text();
-    let data;
-    try {
-      data = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      data = { error: { message: rawText || 'Resposta inválida da API da Anthropic.' } };
-    }
-
-    if (!response.ok || data.error) {
-      const errMsg = data?.error?.message || `Erro na API (${response.status}).`;
-      throw new Error(errMsg);
-    }
-
-    const reply = Array.isArray(data.content)
-      ? data.content
-          .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
-          .map((block) => block.text)
-          .join('\n')
-          .trim()
-      : '';
+${kbContext}`
+   ;
 
     return res.status(200).json({ reply });
   } catch (error) {
